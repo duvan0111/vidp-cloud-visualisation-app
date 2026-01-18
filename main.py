@@ -1,23 +1,27 @@
 """
 Service de visualisation des vidéos stockées par app_agregation (AWS Version).
+Inclut une interface web React pour la visualisation.
 
 Ce microservice permet de:
 1. Lister toutes les vidéos agrégées
 2. Streamer une vidéo en passant son video_id
 3. Rechercher une vidéo par source_video_id (ID du service principal)
+4. Interface web moderne pour naviguer et visualiser les vidéos
 
 Il partage la même infrastructure AWS (S3 + DynamoDB) que app_agregation.
 """
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import StreamingResponse, HTMLResponse, RedirectResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict
 from pydantic_settings import BaseSettings
 from typing import List, Optional
 from datetime import datetime
 from enum import Enum
 from decimal import Decimal
+from pathlib import Path
 import aioboto3
 from botocore.exceptions import ClientError
 import logging
@@ -93,6 +97,11 @@ class VideoMetadata(BaseModel):
     file_size: Optional[int] = None
     duration: Optional[float] = None
     resolution: Optional[str] = None
+    
+    # 🆕 Nouveaux champs pour langue et animaux
+    detected_language: Optional[str] = Field(None, description="Langue détectée dans la vidéo")
+    animals_detected: Optional[List[str]] = Field(None, description="Liste des animaux détectés")
+    
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     error_message: Optional[str] = None
@@ -114,6 +123,8 @@ class VideoStreamInfo(BaseModel):
     file_size: Optional[int] = None
     duration: Optional[float] = None
     resolution: Optional[str] = None
+    language: Optional[str] = None  # 🆕
+    animals: Optional[List[str]] = None  # 🆕
     status: str
 
 # ========== AWS Services ==========
@@ -283,7 +294,6 @@ class AWSServices:
                 )
                 
                 # Stream le contenu depuis S3
-                # Pour aioboto3, on utilise read() en boucle
                 body = response["Body"]
                 while True:
                     chunk = await body.read(settings.CHUNK_SIZE)
@@ -324,6 +334,9 @@ class AWSServices:
     def _convert_dynamodb_to_dict(item: dict) -> dict:
         """Convertit les types DynamoDB (Decimal) en types Python standard."""
         if isinstance(item, dict):
+            # Correction: si le champ est 'animals_detected' et c'est un dict, renvoyer la liste des clés
+            if 'animals_detected' in item and isinstance(item['animals_detected'], dict):
+                item['animals_detected'] = list(item['animals_detected'].keys())
             return {k: AWSServices._convert_dynamodb_to_dict(v) for k, v in item.items()}
         elif isinstance(item, list):
             return [AWSServices._convert_dynamodb_to_dict(v) for v in item]
@@ -363,65 +376,65 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ========== Routes API ==========
+# 🆕 Monter le dossier static pour l'interface web
+static_dir = Path(__file__).parent / "static"
+if static_dir.exists():
+    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    logger.info(f"✅ Static files mounted from: {static_dir}")
+else:
+    logger.warning(f"⚠️ Static directory not found: {static_dir}")
 
-@app.get("/", response_class=HTMLResponse)
-async def root():
-    """Page d'accueil avec documentation."""
-    return """
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Video Visualisation Service (AWS)</title>
-        <style>
-            body { font-family: Arial, sans-serif; max-width: 800px; margin: 50px auto; padding: 20px; }
-            h1 { color: #333; }
-            .aws-badge { background: #FF9900; color: white; padding: 5px 10px; border-radius: 5px; font-size: 12px; }
-            .endpoint { background: #f5f5f5; padding: 15px; margin: 10px 0; border-radius: 5px; }
-            code { background: #e0e0e0; padding: 2px 6px; border-radius: 3px; }
-            .method { font-weight: bold; color: #2196F3; }
-        </style>
-    </head>
-    <body>
-        <h1>🎬 Video Visualisation Service <span class="aws-badge">AWS</span></h1>
-        <p>Ce service permet de visualiser les vidéos stockées par <code>app_agregation</code> sur AWS S3.</p>
-        
-        <h2>Endpoints disponibles:</h2>
-        
-        <div class="endpoint">
-            <p><span class="method">GET</span> <code>/api/videos</code></p>
-            <p>Liste toutes les vidéos disponibles (DynamoDB)</p>
-        </div>
-        
-        <div class="endpoint">
-            <p><span class="method">GET</span> <code>/api/videos/{video_id}</code></p>
-            <p>Récupère les métadonnées d'une vidéo par son ID</p>
-        </div>
-        
-        <div class="endpoint">
-            <p><span class="method">GET</span> <code>/api/videos/by-source/{source_video_id}</code></p>
-            <p>Récupère une vidéo par son ID source (vidp-fastapi-service)</p>
-        </div>
-        
-        <div class="endpoint">
-            <p><span class="method">GET</span> <code>/api/stream/{video_id}</code></p>
-            <p>Streame une vidéo depuis S3 (supporte les range requests)</p>
-        </div>
-        
-        <div class="endpoint">
-            <p><span class="method">GET</span> <code>/api/download/{video_id}</code></p>
-            <p>Génère une URL S3 presignée pour téléchargement direct</p>
-        </div>
-        
-        <div class="endpoint">
-            <p><span class="method">GET</span> <code>/api/health</code></p>
-            <p>Vérifie l'état du service et des connexions AWS</p>
-        </div>
-        
-        <p><a href="/docs">📖 Documentation Swagger</a></p>
-    </body>
-    </html>
+# ========== Routes Web Interface ==========
+
+@app.get("/", response_class=HTMLResponse, tags=["Web Interface"])
+async def web_interface():
     """
+    Serve the React-based web interface for video visualization.
+    """
+    static_dir = Path(__file__).parent / "static"
+    index_file = static_dir / "index.html"
+    
+    if index_file.exists():
+        return FileResponse(index_file)
+    else:
+        # Fallback si le fichier n'existe pas
+        return HTMLResponse("""
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <title>VidP Platform</title>
+            <style>
+                body { 
+                    font-family: Arial, sans-serif; 
+                    background: #111827; 
+                    color: white; 
+                    display: flex; 
+                    align-items: center; 
+                    justify-content: center; 
+                    height: 100vh; 
+                    margin: 0;
+                }
+                .container {
+                    text-align: center;
+                    padding: 40px;
+                    background: #1f2937;
+                    border-radius: 10px;
+                }
+                a { color: #8b5cf6; text-decoration: none; }
+                a:hover { text-decoration: underline; }
+            </style>
+        </head>
+        <body>
+            <div class="container">
+                <h1>🎬 VidP Platform</h1>
+                <p>Interface web non disponible.</p>
+                <p>Consultez <a href="/docs">/docs</a> pour l'API REST.</p>
+            </div>
+        </body>
+        </html>
+        """)
+
+# ========== Routes API ==========
 
 @app.get("/api/health")
 async def health_check():
@@ -478,10 +491,6 @@ async def list_videos(
 ):
     """
     Liste toutes les vidéos disponibles depuis DynamoDB.
-    
-    Args:
-        status_filter: Filtrer par statut (pending, processing, saved, failed)
-        limit: Nombre maximum de résultats
     """
     try:
         status_str = status_filter.value if status_filter else None
@@ -499,9 +508,6 @@ async def list_videos(
 async def get_video_info(video_id: str):
     """
     Récupère les informations d'une vidéo par son ID.
-    
-    Args:
-        video_id: L'ID de la vidéo (UUID)
     """
     try:
         video = await AWSServices.get_video_metadata(video_id)
@@ -525,6 +531,8 @@ async def get_video_info(video_id: str):
             file_size=video.get("file_size"),
             duration=video.get("duration"),
             resolution=video.get("resolution"),
+            language=video.get("detected_language"),  # 🆕
+            animals=video.get("animals_detected"),  # 🆕
             status=video.get("status", "unknown")
         )
         
@@ -538,9 +546,6 @@ async def get_video_info(video_id: str):
 async def get_video_by_source_id(source_video_id: str):
     """
     Récupère une vidéo par son ID source (vidp-fastapi-service).
-    
-    Args:
-        source_video_id: L'ID de la vidéo dans vidp-fastapi-service
     """
     try:
         video = await AWSServices.get_video_by_source_id(source_video_id)
@@ -566,6 +571,8 @@ async def get_video_by_source_id(source_video_id: str):
             file_size=video.get("file_size"),
             duration=video.get("duration"),
             resolution=video.get("resolution"),
+            language=video.get("detected_language"),  # 🆕
+            animals=video.get("animals_detected"),  # 🆕
             status=video.get("status", "unknown")
         )
         
@@ -579,9 +586,6 @@ async def get_video_by_source_id(source_video_id: str):
 async def stream_video(video_id: str, request: Request):
     """
     Streame une vidéo depuis S3 avec support des range requests.
-    
-    Args:
-        video_id: L'ID de la vidéo à streamer
     """
     try:
         # Récupérer les métadonnées depuis DynamoDB
@@ -680,10 +684,6 @@ async def stream_video(video_id: str, request: Request):
 async def download_video(video_id: str, expiration: int = 3600):
     """
     Génère une URL S3 presignée pour téléchargement direct.
-    
-    Args:
-        video_id: L'ID de la vidéo
-        expiration: Durée de validité de l'URL en secondes (default: 1h)
     """
     try:
         video = await AWSServices.get_video_metadata(video_id)
@@ -719,6 +719,8 @@ if __name__ == "__main__":
     logger.info(f"📦 S3 Bucket: {settings.S3_BUCKET_NAME}")
     logger.info(f"🗄️ DynamoDB Table: {settings.DYNAMODB_TABLE_NAME}")
     logger.info(f"🌍 AWS Region: {settings.AWS_REGION}")
+    logger.info(f"🌐 Interface web: http://{settings.HOST}:{settings.PORT}/")
+    logger.info(f"📚 Documentation API: http://{settings.HOST}:{settings.PORT}/docs")
     
     uvicorn.run(
         app,
